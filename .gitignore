@@ -1,0 +1,30 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Packet captures and exported media dumps
+.capture/
+*.bin
+*.pcap
+*.pcapng
+*.h264
+*.h265
+*.mp4
+*.mpg
+*.ps
+
+# Local configuration & credentials
+.env
+.env.*
+saved_nvrs.json
+
+# Editor & OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini

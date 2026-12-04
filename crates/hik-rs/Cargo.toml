@@ -1,0 +1,36 @@
+[package]
+name = "hik-rs"
+description = "Clean-room Rust implementation of the Hikvision private protocol on TCP/8000"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "hik_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hikdump"
+path = "src/bin/hikdump.rs"
+
+[[bin]]
+name = "hiklogin"
+path = "src/bin/hiklogin.rs"
+
+[[bin]]
+name = "hiksearch"
+path = "src/bin/hiksearch.rs"
+
+[[bin]]
+name = "hikptz"
+path = "src/bin/hikptz.rs"
+
+[[bin]]
+name = "hikprobe"
+path = "src/bin/hikprobe.rs"
+
+[dependencies]
+num-bigint = { version = "0.4", features = ["rand"] }
+num-traits = "0.2"
+rand = "0.8"
+aes = "0.8"
