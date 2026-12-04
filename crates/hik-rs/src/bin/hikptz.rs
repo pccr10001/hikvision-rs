@@ -5,8 +5,9 @@
 //! cargo run --bin hikptz -- <host[:port]> <user> <password> [channel=33] [cmd=21] [stop=0]
 //! ```
 //!
-//! Command numbers follow the SDK: 21 tilt up, 22 tilt down, 23 pan left,
-//! 24 pan right, 25 zoom in, 26 zoom out.  `stop=1` releases the movement.
+//! Command numbers follow the SDK: 11 zoom in, 12 zoom out, 13 focus near,
+//! 14 focus far, 15 iris open, 16 iris close, 21 tilt up, 22 tilt down,
+//! 23 pan left, 24 pan right, 25..28 diagonals. `stop=1` releases the movement.
 
 use std::env;
 use std::process::exit;

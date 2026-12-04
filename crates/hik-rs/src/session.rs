@@ -851,6 +851,126 @@ impl NvrSession {
         filter_usable_channels(&self.discover_channels())
     }
 
+    /// Query whether `channel` supports PTZ / motorized lens control.
+    ///
+    /// Probes `DEVICE_ABILITY_INFO` (`<PTZAbility>` XML, `0x0001_1000`) first, then
+    /// falls back to `NET_DVR_GET_PTZPOS` (`0x0003_0292`), `NET_DVR_GET_DECODERCFG_V30`
+    /// (`0x0011_0070`), and ISAPI `STDXMLConfig` (`0x0011_7000`) for older or
+    /// ONVIF-bridged cameras.
+    pub fn ptz_capability(&self, channel: u32) -> Result<crate::ptz::PtzCapability, Error> {
+        use crate::ptz::{
+            build_ptz_ability_body, build_std_xml_get_body, parse_ptz_ability_xml, PtzCapability,
+            CMD_GET_DECODERCFG_V30, CMD_GET_DEVICE_ABILITY, CMD_GET_PTZPOS, CMD_STD_XML_CONFIG,
+        };
+
+        self.inner.check_usable()?;
+        let mut cap = PtzCapability::default();
+
+        // 1. Primary: <PTZAbility> XML via NET_DVR_GetDeviceAbility (0x0001_1000)
+        match self.v99_request(CMD_GET_DEVICE_ABILITY, &build_ptz_ability_body(channel)) {
+            Ok(payload) => {
+                let xml = String::from_utf8_lossy(&payload);
+                cap = parse_ptz_ability_xml(&xml);
+                if cap.supported {
+                    return Ok(cap);
+                }
+            }
+            Err(e) if e.is_auth() || e.is_disconnected() => return Err(e),
+            Err(_) => {}
+        }
+
+        // 2. Fallback: NET_DVR_GET_PTZPOS (0x0003_0292)
+        match self.v99_request(CMD_GET_PTZPOS, &channel.to_be_bytes()) {
+            Ok(payload) if !payload.is_empty() => {
+                cap.supported = true;
+                cap.pan_tilt = true;
+                cap.zoom = true;
+                cap.speed_supported = true;
+                return Ok(cap);
+            }
+            Err(e) if e.is_auth() || e.is_disconnected() => return Err(e),
+            _ => {}
+        }
+
+        // 3. Fallback: NET_DVR_GET_DECODERCFG_V30 (0x0011_0070) for RS-485 / legacy PTZ
+        match self.v99_request(CMD_GET_DECODERCFG_V30, &channel.to_be_bytes()) {
+            Ok(payload) if !payload.is_empty() => {
+                cap.supported = true;
+                cap.pan_tilt = true;
+                cap.zoom = true;
+                cap.speed_supported = true;
+                return Ok(cap);
+            }
+            Err(e) if e.is_auth() || e.is_disconnected() => return Err(e),
+            _ => {}
+        }
+
+        // 4. Fallback: ISAPI GET /ISAPI/PTZCtrl/channels/{idx}/capabilities via STDXMLConfig
+        let start_dchan = self.snapshot().login.default_start_channel();
+        let isapi_ch = if start_dchan > 1 && channel >= start_dchan {
+            channel - start_dchan + 1
+        } else {
+            channel
+        };
+        let path = format!("/ISAPI/PTZCtrl/channels/{isapi_ch}/capabilities");
+        match self.v99_request(CMD_STD_XML_CONFIG, &build_std_xml_get_body(&path)) {
+            Ok(payload) if !payload.is_empty() => {
+                let xml = String::from_utf8_lossy(&payload);
+                let parsed = parse_ptz_ability_xml(&xml);
+                if parsed.supported {
+                    return Ok(parsed);
+                }
+            }
+            Err(e) if e.is_auth() || e.is_disconnected() => return Err(e),
+            _ => {}
+        }
+
+        Ok(cap)
+    }
+
+    /// Start or stop a PTZ movement / lens operation on `channel`.
+    ///
+    /// When `speed` is `Some(1..=7)`, sends `CMD_PTZ_WITH_SPEED` (`0x0003_0203`)
+    /// and automatically falls back to speedless `CMD_PTZ` (`0x0003_0200`) if the
+    /// device rejects `0x0003_0203` as unsupported (`status 7`).
+    pub fn ptz_control(
+        &self,
+        channel: u32,
+        cmd: crate::ptz::PtzCommand,
+        stop: bool,
+        speed: Option<u8>,
+    ) -> Result<(), Error> {
+        use crate::ptz::{build_ptz_body, build_ptz_speed_body, CMD_PTZ, CMD_PTZ_WITH_SPEED};
+
+        if let Some(spd) = speed {
+            let body = build_ptz_speed_body(channel, cmd, stop, spd);
+            match self.v99_request(CMD_PTZ_WITH_SPEED, &body) {
+                Ok(_) => return Ok(()),
+                Err(Error::Protocol(msg)) if msg.contains("status 7 ") => {
+                    // Older device doesn't implement 0x0003_0203: fall back to 0x0003_0200.
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let body = build_ptz_body(channel, cmd, stop);
+        self.v99_request(CMD_PTZ, &body)?;
+        Ok(())
+    }
+
+    /// Save, clear, or recall a PTZ preset (`1..=300`) on `channel`.
+    pub fn ptz_preset(
+        &self,
+        channel: u32,
+        action: crate::ptz::PtzPresetAction,
+        preset_index: u32,
+    ) -> Result<(), Error> {
+        use crate::ptz::{build_ptz_preset_body, CMD_PTZ};
+
+        let body = build_ptz_preset_body(channel, action, preset_index);
+        self.v99_request(CMD_PTZ, &body)?;
+        Ok(())
+    }
+
     /// Query the NVR's current local wall-clock time (`NET_DVR_GET_TIMECFG`, `0x0002_0500`).
     pub fn device_time(&self) -> Result<crate::playback::HikTime, Error> {
         let payload = self.v99_request(crate::playback::CMD_GET_TIME, &[])?;

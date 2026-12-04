@@ -548,6 +548,8 @@ pub struct MockNvrConfig {
     /// Optional number of online/usable channels reported by channel discovery
     /// (`None` = all `channel_count` channels online).
     pub online_channels: Option<u32>,
+    /// Channels that advertise PTZ capability and accept PTZ control/preset commands.
+    pub ptz_channels: Vec<u32>,
     pub codec: Codec,
     pub fps: u32,
     pub video_source: MockVideoSource,
@@ -563,11 +565,21 @@ impl Default for MockNvrConfig {
             start_channel: 33,
             channel_count: 32,
             online_channels: None,
+            ptz_channels: Vec::new(),
             codec: Codec::H264,
             fps: 15,
             video_source: MockVideoSource::H264IpcmPattern(MockVideoPattern::default()),
         }
     }
+}
+
+/// Recorded PTZ command received by [`MockNvrServer`] (for integration tests).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MockPtzEvent {
+    pub cmd_id: u32,
+    pub channel: u32,
+    pub value: i32,
+    pub param: Option<u32>,
 }
 
 struct MockSession {
@@ -587,6 +599,7 @@ struct MockServerState {
     stream_kick_epoch: AtomicU64,
     next_session_id: AtomicU32,
     sessions: Mutex<HashMap<[u8; 4], MockSession>>,
+    ptz_events: Mutex<Vec<MockPtzEvent>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -624,6 +637,7 @@ impl MockNvrServer {
             stream_kick_epoch: AtomicU64::new(0),
             next_session_id: AtomicU32::new(0x44e1_da57),
             sessions: Mutex::new(HashMap::new()),
+            ptz_events: Mutex::new(Vec::new()),
             workers: Mutex::new(Vec::new()),
         });
 
@@ -653,6 +667,11 @@ impl MockNvrServer {
     /// Total number of successful logins processed so far.
     pub fn login_count(&self) -> usize {
         self.state.login_count.load(Ordering::SeqCst)
+    }
+
+    /// Snapshot of PTZ commands received by this mock NVR.
+    pub fn ptz_events(&self) -> Vec<MockPtzEvent> {
+        self.state.ptz_events.lock().unwrap().clone()
     }
 
     /// Total number of rejected/failed login attempts processed so far.
@@ -1099,10 +1118,96 @@ fn handle_v99_query(stream: &mut TcpStream, req: &[u8], state: &Arc<MockServerSt
         crate::playback::CMD_PLAYBACK_BY_TIME => {
             handle_mock_playback(stream, req, state);
         }
+        crate::ptz::CMD_GET_DEVICE_ABILITY => {
+            let body = &req[32..];
+            if body.len() >= 4
+                && u32::from_be_bytes([body[0], body[1], body[2], body[3]])
+                    == crate::ptz::DEVICE_ABILITY_INFO
+            {
+                let xml_in = String::from_utf8_lossy(&body[4..]);
+                let ch = extract_mock_channel_no(&xml_in).unwrap_or(state.config.start_channel);
+                let has_ptz = state.config.ptz_channels.contains(&ch);
+                let xml_out = if has_ptz {
+                    format!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                         <PTZAbility version=\"2.0\">\n\
+                         <channelNO>{ch}</channelNO>\n\
+                         <Preset><presetNum min=\"1\" max=\"300\"/></Preset>\n\
+                         <ControlSpeed min=\"1\" max=\"7\"/>\n\
+                         <Support3DPTZ>true</Support3DPTZ>\n\
+                         </PTZAbility>\n"
+                    )
+                } else {
+                    format!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                         <PTZAbility version =\"2.0\">\n\
+                         <channelNO>{ch}</channelNO>\n\
+                         <Preset>\n\
+                         <presetNum min=\"0\" max=\"0\"/>\n\
+                         </Preset>\n\
+                         <Support3DPTZ>false</Support3DPTZ>\n\
+                         </PTZAbility>\n"
+                    )
+                };
+                let reply = build_v99_reply(1, 0, xml_out.as_bytes());
+                let _ = stream.write_all(&reply);
+            } else {
+                let _ = stream.write_all(&build_error_reply_16(17));
+            }
+        }
+        crate::ptz::CMD_GET_PTZPOS | crate::ptz::CMD_GET_DECODERCFG_V30 => {
+            let body = &req[32..];
+            if body.len() >= 4 {
+                let ch = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+                if state.config.ptz_channels.contains(&ch) {
+                    let reply = build_v99_reply(1, 0, &[0u8; 16]);
+                    let _ = stream.write_all(&reply);
+                } else {
+                    let _ = stream.write_all(&build_error_reply_16(13));
+                }
+            } else {
+                let _ = stream.write_all(&build_error_reply_16(17));
+            }
+        }
+        crate::ptz::CMD_STD_XML_CONFIG => {
+            let _ = stream.write_all(&build_error_reply_16(0x39));
+        }
+        crate::ptz::CMD_PTZ | crate::ptz::CMD_PTZ_WITH_SPEED => {
+            let body = &req[32..];
+            if body.len() >= 8 {
+                let ch = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+                let val = i32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+                let param = if body.len() >= 12 {
+                    Some(u32::from_be_bytes([body[8], body[9], body[10], body[11]]))
+                } else {
+                    None
+                };
+                if state.config.ptz_channels.contains(&ch) {
+                    state.ptz_events.lock().unwrap().push(MockPtzEvent {
+                        cmd_id: cmd,
+                        channel: ch,
+                        value: val,
+                        param,
+                    });
+                    let reply = build_v99_reply(1, 0, &[]);
+                    let _ = stream.write_all(&reply);
+                } else {
+                    let _ = stream.write_all(&build_error_reply_16(13));
+                }
+            } else {
+                let _ = stream.write_all(&build_error_reply_16(17));
+            }
+        }
         _ => {
             let _ = stream.write_all(&build_error_reply_16(7));
         }
     }
+}
+
+fn extract_mock_channel_no(xml: &str) -> Option<u32> {
+    let start = xml.find("<channelNO>")? + "<channelNO>".len();
+    let end = xml[start..].find("</channelNO>")?;
+    xml[start..start + end].trim().parse().ok()
 }
 
 fn mock_device_now() -> crate::playback::HikTime {
@@ -2820,6 +2925,79 @@ mod tests {
         assert!(mp4_bytes.windows(4).any(|w| w == b"moov"));
         assert!(mp4_bytes.windows(4).any(|w| w == b"avc1"));
         assert!(mp4_bytes.windows(4).any(|w| w == b"alaw"));
+
+        server.stop();
+    }
+
+    #[test]
+    fn mock_nvr_ptz_capability_control_and_preset_end_to_end() {
+        use crate::ptz::{
+            PtzCommand, PtzPresetAction, CMD_PTZ, CMD_PTZ_WITH_SPEED,
+        };
+
+        let mut server = MockNvrServer::start(MockNvrConfig {
+            channel_count: 4,
+            ptz_channels: vec![33, 35],
+            ..Default::default()
+        })
+        .expect("start mock nvr");
+        let session = NvrSession::connect(NvrConfig::new(server.addr(), "admin", "12345"))
+            .expect("connect mock nvr");
+
+        // PTZ-capable channel 33
+        let cap33 = session.ptz_capability(33).expect("ptz_capability ch33");
+        assert!(cap33.supported);
+        assert!(cap33.pan_tilt);
+        assert!(cap33.zoom);
+        assert!(cap33.presets);
+        assert_eq!(cap33.max_presets, 300);
+        assert!(cap33.support_3d_ptz);
+
+        // Non-PTZ channel 34
+        let cap34 = session.ptz_capability(34).expect("ptz_capability ch34");
+        assert!(!cap34.supported);
+        assert!(!cap34.pan_tilt);
+        assert_eq!(cap34.max_presets, 0);
+
+        // Control start + stop with speed on ch 33
+        session
+            .ptz_control(33, PtzCommand::TiltUp, false, Some(5))
+            .expect("ptz start");
+        session
+            .ptz_control(33, PtzCommand::TiltUp, true, Some(5))
+            .expect("ptz stop");
+        session
+            .ptz_preset(33, PtzPresetAction::Goto, 3)
+            .expect("ptz preset goto");
+        // Non-PTZ channel rejects PTZ commands
+        assert!(session
+            .ptz_control(34, PtzCommand::PanLeft, false, Some(4))
+            .is_err());
+
+        let events = server.ptz_events();
+        assert_eq!(
+            events,
+            vec![
+                MockPtzEvent {
+                    cmd_id: CMD_PTZ_WITH_SPEED,
+                    channel: 33,
+                    value: 21,
+                    param: Some(5),
+                },
+                MockPtzEvent {
+                    cmd_id: CMD_PTZ_WITH_SPEED,
+                    channel: 33,
+                    value: -22,
+                    param: Some(5),
+                },
+                MockPtzEvent {
+                    cmd_id: CMD_PTZ,
+                    channel: 33,
+                    value: 39,
+                    param: Some(3),
+                },
+            ]
+        );
 
         server.stop();
     }

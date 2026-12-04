@@ -140,6 +140,7 @@ fn pipeline_16ch_decode_pagination_and_layout_upgrade() {
         codec: Codec::H264,
         fps: 15,
         video_source: MockVideoSource::H264IpcmPattern(MockVideoPattern::default()),
+        ..Default::default()
     };
     let mut server = MockNvrServer::start(mock_cfg.clone()).expect("start MockNvrServer");
     let addr = server.addr();

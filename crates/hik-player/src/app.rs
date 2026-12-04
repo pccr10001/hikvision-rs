@@ -22,6 +22,7 @@ use crate::audio_out::{AudioPlayer, AudioSlotTarget};
 use crate::decoder_pool::{DecodeStats, DecoderPool, RepaintCallback};
 use crate::fonts::install_cjk_fonts;
 use crate::playback_ui::{PlaybackController, PlaybackTarget};
+use crate::ptz_ui::{PtzChannelKey, PtzController, PtzTarget};
 use crate::state::{normalize_nvr_addr, NvrEntry, PlayerState};
 use crate::storage::{load_saved_nvrs, save_nvrs, SavedNvr};
 
@@ -144,6 +145,7 @@ pub struct HikPlayerApp {
     decoder_pool: DecoderPool,
     audio_player: AudioPlayer,
     playback: PlaybackController,
+    ptz: PtzController,
     demo_servers: HashMap<String, MockNvrServer>,
 
     // Saved NVR presets loaded from / persisted to nvr_list.json
@@ -170,7 +172,8 @@ pub struct HikPlayerApp {
 
 impl Drop for HikPlayerApp {
     fn drop(&mut self) {
-        // Stop audio output first so waveOut releases cleanly before tearing down streams.
+        // Stop audio output and any active PTZ movement first.
+        self.ptz.stop_active_move();
         self.audio_player.stop();
         self.playback.stop_all();
         // Stop TCP stream readers so AU/audio queues close immediately,
@@ -198,6 +201,7 @@ impl HikPlayerApp {
         let state = PlayerState::new(opts.initial_layout);
         let audio_player = AudioPlayer::new(state.volume, state.muted);
         let playback = PlaybackController::new(Arc::clone(&repaint_cb));
+        let ptz = PtzController::new(Arc::clone(&repaint_cb));
 
         let mut app = Self {
             mode: ViewMode::Live,
@@ -206,6 +210,7 @@ impl HikPlayerApp {
             decoder_pool: DecoderPool::new(),
             audio_player,
             playback,
+            ptz,
             demo_servers: HashMap::new(),
             saved_nvrs,
             sidebar_open: true,
@@ -358,10 +363,28 @@ impl HikPlayerApp {
         None
     }
 
+    fn resolve_active_ptz_target(&self, desired: &[Option<SlotSpec>]) -> Option<PtzTarget> {
+        let slot_idx = self.state.active_audio_slot(desired)?;
+        let spec = desired.get(slot_idx)?.as_ref()?;
+        let nvr = self.state.nvrs.iter().find(|n| n.id == spec.key.nvr_id)?;
+        let display_index = nvr
+            .active_channels()
+            .iter()
+            .find(|c| c.channel == spec.key.channel)
+            .map(|c| c.display_index)
+            .unwrap_or(1);
+        Some(PtzTarget {
+            key: PtzChannelKey::new(spec.key.nvr_id.clone(), spec.key.channel),
+            display_index,
+            session: nvr.session.clone(),
+        })
+    }
+
     fn enter_playback_mode(&mut self, ctx: &egui::Context) {
         if self.mode == ViewMode::Playback {
             return;
         }
+        self.ptz.stop_active_move();
         let target = self.resolve_default_playback_target();
         self.audio_player.sync_slot(None);
         self.preview.stop_all();
@@ -451,6 +474,7 @@ impl HikPlayerApp {
                     start_channel: 33,
                     channel_count: 32,
                     online_channels: None,
+                    ptz_channels: vec![33, 34, 35, 36],
                     codec: hik_rs::Codec::H264,
                     fps: 15,
                     video_source: MockVideoSource::H264IpcmPattern(MockVideoPattern::default()),
@@ -535,6 +559,7 @@ impl HikPlayerApp {
     }
 
     fn remove_nvr_by_id(&mut self, nvr_id: &str, now: Instant) {
+        self.ptz.clear_nvr(nvr_id);
         if self
             .playback
             .target()
@@ -594,6 +619,7 @@ impl HikPlayerApp {
 
                             let id = self.state.allocate_nvr_id("nvr");
                             self.preview.register_nvr(id.clone(), session.clone());
+                            self.ptz.probe_nvr_channels(&id, &session, &usable);
 
                             let entry = NvrEntry {
                                 id,
@@ -672,6 +698,7 @@ impl HikPlayerApp {
                             };
 
                             self.preview.register_nvr(id.clone(), session.clone());
+                            self.ptz.probe_nvr_channels(&id, &session, &usable);
                             self.demo_servers.insert(id.clone(), server);
 
                             let entry = NvrEntry {
@@ -725,6 +752,11 @@ impl HikPlayerApp {
                                 nvr_name = entry.name.clone();
                             }
                             // Force slots using this NVR to restart against the fresh session.
+                            self.ptz.clear_nvr(&nvr_id);
+                            if let Some(entry) = self.state.nvrs.iter().find(|n| n.id == nvr_id) {
+                                self.ptz
+                                    .probe_nvr_channels(&nvr_id, &new_session, &entry.channels);
+                            }
                             self.preview.unregister_nvr(&nvr_id);
                             self.preview.register_nvr(nvr_id, new_session);
                             self.state.clamp_page();
@@ -755,6 +787,10 @@ impl HikPlayerApp {
                         entry.set_discovered_channels(all_channels);
                         usable_cnt = entry.channels.len();
                         nvr_name = entry.name.clone();
+                    }
+                    if let Some(entry) = self.state.nvrs.iter().find(|n| n.id == nvr_id) {
+                        self.ptz
+                            .probe_nvr_channels(&nvr_id, &entry.session, &entry.channels);
                     }
                     self.state.clamp_page();
                     self.state.request_immediate_reconcile(now);
@@ -1493,13 +1529,17 @@ impl HikPlayerApp {
                                                 _ => ("×", Color32::from_rgb(100, 110, 125)),
                                             };
 
+                                            let has_ptz = self
+                                                .ptz
+                                                .is_supported(&PtzChannelKey::new(&nvr.id, ch));
+                                            let ptz_tag = if has_ptz { " [PTZ]" } else { "" };
                                             let row_text = match &ch_info.camera_ip {
                                                 Some(ip) => format!(
-                                                    "{dot} CH {:02}  {ip}",
+                                                    "{dot} CH {:02}{ptz_tag}  {ip}",
                                                     ch_info.display_index
                                                 ),
                                                 None => format!(
-                                                    "{dot} CH {:02}",
+                                                    "{dot} CH {:02}{ptz_tag}",
                                                     ch_info.display_index
                                                 ),
                                             };
@@ -1909,6 +1949,12 @@ impl HikPlayerApp {
     ) {
         let mut clicked_slot: Option<usize> = None;
         let mut double_clicked_slot: Option<usize> = None;
+        let mut canvas_rect = Rect::NOTHING;
+        let pointer_over_ptz = self
+            .ptz
+            .last_overlay_rect()
+            .zip(ctx.input(|i| i.pointer.hover_pos()))
+            .is_some_and(|(r, p)| r.contains(p));
 
         egui::CentralPanel::default()
             .frame(
@@ -1918,11 +1964,12 @@ impl HikPlayerApp {
             )
             .show(ctx, |ui| {
                 let grid_rect = ui.available_rect_before_wrap();
+                canvas_rect = grid_rect;
                 ui.advance_cursor_after_rect(grid_rect);
 
                 // Mouse wheel pagination when hovering over the central video grid
-                // (rect_contains_pointer ignores occluded areas behind popups/modals).
-                if !self.show_add_modal && ui.rect_contains_pointer(grid_rect) {
+                // (ignore occluded areas behind modals or the floating PTZ control pad).
+                if !self.show_add_modal && !pointer_over_ptz && ui.rect_contains_pointer(grid_rect) {
                     let delta_y = ctx.input(|i| i.raw_scroll_delta.y);
                     if delta_y.abs() > 0.001 {
                         self.state.handle_wheel_scroll(delta_y, now);
@@ -2009,13 +2056,15 @@ impl HikPlayerApp {
                             }
                         }
 
-                        // Tile interaction
+                        // Tile interaction (ignore clicks that hit the floating PTZ overlay)
                         let tile_id = ui.make_persistent_id(("hik_video_tile", slot_idx));
                         let resp = ui.interact(tile_rect, tile_id, Sense::click());
-                        if resp.double_clicked() {
-                            double_clicked_slot = Some(slot_idx);
-                        } else if resp.clicked() {
-                            clicked_slot = Some(slot_idx);
+                        if !pointer_over_ptz {
+                            if resp.double_clicked() {
+                                double_clicked_slot = Some(slot_idx);
+                            } else if resp.clicked() {
+                                clicked_slot = Some(slot_idx);
+                            }
                         }
 
                         let painter = ui.painter_at(tile_rect);
@@ -2172,6 +2221,14 @@ impl HikPlayerApp {
         } else if let Some(idx) = clicked_slot {
             self.state.selected_slot = Some(idx);
         }
+
+        // Float the PTZ control pad directly in the bottom-right corner of the video
+        // area whenever the focused channel is confirmed to support PTZ.
+        if !self.show_add_modal && canvas_rect != Rect::NOTHING {
+            let ptz_target = self.resolve_active_ptz_target(desired);
+            self.ptz
+                .render_floating_overlay(ctx, canvas_rect, self.state.show_hud, ptz_target);
+        }
     }
 
     fn render_bottom_status_bar(
@@ -2273,6 +2330,7 @@ impl eframe::App for HikPlayerApp {
         let now = Instant::now();
 
         self.drain_bg_events(now);
+        self.ptz.drain_events();
         self.handle_global_shortcuts(ctx, now);
 
         // Execute debounced or immediate reconcile once due (Live mode only).

@@ -20,6 +20,7 @@ pub mod mp4;
 pub mod playback;
 pub mod preview;
 pub mod proto;
+pub mod ptz;
 pub mod rsa;
 pub mod rtp;
 pub mod session;
@@ -32,7 +33,7 @@ pub use audio::{
 pub use client::{build_stream_request, Device, MediaStream, StreamType};
 pub use mock_nvr::{
     generate_h264_ipcm_frame, generate_h264_ipcm_frame_with_id, generate_h264_ipcm_from_yuv420,
-    MockNvrConfig, MockNvrServer, MockVideoPattern, MockVideoSource,
+    MockNvrConfig, MockNvrServer, MockPtzEvent, MockVideoPattern, MockVideoSource,
 };
 pub use mp4::Mp4Writer;
 pub use playback::{
@@ -48,6 +49,12 @@ pub use preview::{
 };
 pub use proto::channels::ChannelInfo;
 pub use proto::stream::{MediaInfo, StreamEvent, StreamParser};
+pub use ptz::{
+    build_ptz_ability_body, build_ptz_body, build_ptz_preset_body, build_ptz_speed_body,
+    parse_ptz_ability_xml, PtzCapability, PtzCommand, PtzPresetAction, CMD_GET_DECODERCFG_V30,
+    CMD_GET_DEVICE_ABILITY, CMD_GET_PTZPOS, CMD_PTZ, CMD_PTZ_WITH_SPEED, CMD_STD_XML_CONFIG,
+    DEVICE_ABILITY_INFO, PTZ_SPEED_MAX, PTZ_SPEED_MIN,
+};
 pub use rtp::{AccessUnit, AccessUnitAssembler, Codec, Depacketizer};
 pub use session::{
     NvrConfig, NvrSession, OwnedMediaStream, SessionEvent, SessionEventCallback, SessionSnapshot,

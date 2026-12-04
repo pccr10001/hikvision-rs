@@ -214,8 +214,13 @@ All playback/search commands use the standard 32-byte v99 (`0x63`) header on a d
     * `0x0000_0014`: **MPEG-2 Program Stream** (`0x000001BA` pack headers, `0x000001BC` PSM mapping `0x1b`=H.264 / `0x24`=H.265 / `0x90`=G.711A / `0x91`=G.711U / `0x0f`=AAC, `0x000001E0` Annex-B video PES with 90 kHz PTS, `0x000001C0` audio PES)
     * `0x0000_0015` (`len = 8`): end-of-stream (`EOF`)
 
-## 6. PTZ capability
+## 6. PTZ capability, movement & presets
 
-`NET_DVR_GetDVRConfig(NET_DVR_GET_PTZ_POINT = 3245)` and
-`NET_DVR_GetPTZProtocol_Ex()` both answer `err=23 (not supported)` on channels
-without PTZ, which is the cheap way to decide whether to offer PTZ in a UI.
+* **Capability query (`cmd = 0x0001_1000`, `NET_DVR_GetDeviceAbility`)**:
+  body = `0x0000_0011u32 BE` (`DEVICE_ABILITY_INFO`) + UTF-8 XML `<PTZAbility version='2.0'><channelNO>{channel}</channelNO></PTZAbility>`.
+  Reply (`status = 1`) carries `<PTZAbility>` XML (fixed cameras return `<presetNum min="0" max="0"/>` and `<Support3DPTZ>false</Support3DPTZ>`; PTZ/varifocal cameras advertise presets, 3D PTZ, speed, zoom, focus, or pan/tilt tags).
+  Fallback probes: `0x0003_0292` (`NET_DVR_GET_PTZPOS`, 4B channel BE), `0x0011_0070` (`NET_DVR_GET_DECODERCFG_V30`, 4B channel BE), and `0x0011_7000` (`NET_DVR_STDXMLConfig`, `GET /ISAPI/PTZCtrl/channels/{idx}/capabilities`). Non-PTZ channels answer wire `status = 0x0d` (`13`).
+* **PTZ control (`cmd = 0x0003_0200`)**: 8-byte body `channel u32 BE | value i32 BE` (`start = cmd`, `stop = -(cmd + 1)`).
+* **PTZ control with speed (`cmd = 0x0003_0203`)**: 12-byte body `channel u32 BE | value i32 BE | speed u32 BE` (`speed` in `1..=7`).
+  * Command codes: `11` zoom in, `12` zoom out, `13` focus near, `14` focus far, `15` iris open, `16` iris close, `21` tilt up, `22` tilt down, `23` pan left, `24` pan right, `25` up-left, `26` up-right, `27` down-left, `28` down-right, `29` auto pan.
+* **PTZ preset (`cmd = 0x0003_0200`)**: 12-byte body `channel u32 BE | action u32 BE | preset_index u32 BE` (`8` = `SET_PRESET`, `9` = `CLE_PRESET`, `39` = `GOTO_PRESET`).

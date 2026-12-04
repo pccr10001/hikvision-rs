@@ -14,9 +14,9 @@ Nothing in this workspace links, loads, or ships any vendor SDK DLL or `ffmpeg`.
 | Live streaming (RTP over TCP, H.264 & H.265 depacketization + `AccessUnitAssembler`, G.711A/μ, PCM, AAC audio) | Complete |
 | 16-channel concurrent preview engine (`PreviewManager`, `ConnectionPacer`, keyframe-preserving `BoundedAuQueue`, auto stream switching) | Complete |
 | Record search, playback & clip download (`device_time`, `record_time_span`, `find_records`, `find_recorded_days_in_month`, MPEG-2 PS playback, pure-Rust `.mp4` / `.mpg` export) | Complete |
-| PTZ control (`CMD_PTZ`, `Device::ptz`, `hikptz` CLI) | Complete |
+| PTZ control & capability probing (`ptz_capability`, `ptz_control` with speed `1–7`, `ptz_preset`, `hikptz` CLI) | Complete |
 | Windows Media Foundation decoder (`hik-mft`: D3D11 hardware H.264/H.265 + software fallback + AAC audio) | Complete |
-| Desktop player (`hik-player`: 1×1–4×4 live view, double-click zoom, wheel paging, multi-NVR, audio volume/mute, single-channel playback with calendar, zoomable timeline & clip download) | Complete |
+| Desktop player (`hik-player`: 1×1–4×4 live view, double-click zoom, wheel paging, multi-NVR, audio volume/mute, floating PTZ control pad, single-channel playback with calendar, zoomable timeline & clip download) | Complete |
 
 ## Quick start
 
@@ -43,7 +43,7 @@ cargo run --bin hikprobe -- 10.0.0.10:8000 admin secret
 # Query device time, archive span, and recordings for a channel
 cargo run --bin hiksearch -- 10.0.0.10:8000 admin secret 33
 
-# Send a PTZ command (21=up, 22=down, 23=left, 24=right, 25=zoom in, 26=zoom out)
+# Send a PTZ command (11=zoom in, 12=zoom out, 21=up, 22=down, 23=left, 24=right)
 cargo run --bin hikptz -- 10.0.0.10:8000 admin secret 33 21
 
 # Convert an offline port-8000 media capture into an Annex-B elementary stream
@@ -66,6 +66,7 @@ crates/
     audio.rs           Pure-Rust G.711 A-law/μ-law, PCM, and RFC 3640 AAC extraction
     playback.rs        Record search, calendar queries, MPEG-2 PS demuxer & playback stream
     mp4.rs             Pure-Rust ISO-BMFF (.mp4) muxer for H.264/H.265 + audio clips
+    ptz.rs             PTZ capability probing (`<PTZAbility>`), movement/speed & preset builders
     rsa.rs             RSA-1024, PKCS#1 v1.5, 140-byte DER public key
     md5.rs, sha256.rs  Hash primitives
     client.rs          Low-level TCP client (`Device`, `StreamType`, `CMD_PTZ`)
@@ -134,27 +135,26 @@ fn main() -> Result<(), hik_rs::Error> {
 }
 ```
 
-### PTZ control
+### PTZ capability check, movement, and presets
 
 ```rust
 use std::{thread, time::Duration};
-use hik_rs::{client::CMD_PTZ, NvrConfig, NvrSession};
+use hik_rs::{NvrConfig, NvrSession, PtzCommand, PtzPresetAction};
 
 fn main() -> Result<(), hik_rs::Error> {
     let session = NvrSession::connect(NvrConfig::new("10.0.0.10:8000", "admin", "secret"))?;
-    let channel: u32 = session.usable_channels()[0].channel;
-    let cmd: i32 = 21; // 21=up, 22=down, 23=left, 24=right, 25=zoom in, 26=zoom out
+    let ch = session.usable_channels()[0].channel;
 
-    let mut body = [0u8; 8];
-    body[0..4].copy_from_slice(&channel.to_be_bytes());
-    body[4..8].copy_from_slice(&cmd.to_be_bytes());
-    session.v99_request(CMD_PTZ, &body)?;
+    let cap = session.ptz_capability(ch)?;
+    if cap.supported {
+        session.ptz_control(ch, PtzCommand::TiltUp, false, Some(4))?;
+        thread::sleep(Duration::from_millis(500));
+        session.ptz_control(ch, PtzCommand::TiltUp, true, Some(4))?;
 
-    thread::sleep(Duration::from_millis(500));
-
-    let stop = -(cmd + 1);
-    body[4..8].copy_from_slice(&stop.to_be_bytes());
-    session.v99_request(CMD_PTZ, &body)?;
+        if cap.presets {
+            session.ptz_preset(ch, PtzPresetAction::Goto, 1)?;
+        }
+    }
     Ok(())
 }
 ```

@@ -9,5 +9,6 @@ pub mod audio_out;
 pub mod decoder_pool;
 pub mod fonts;
 pub mod playback_ui;
+pub mod ptz_ui;
 pub mod state;
 pub mod storage;
